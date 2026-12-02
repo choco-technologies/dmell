@@ -11,7 +11,7 @@ set(MOUNT_MODULE_NAME mount)
 # Cortex-M7; reserve space for that call chain, not just argument parsing.
 # Keep the requirement within dmell's 4 KiB stack: synchronous shell commands
 # are checked against the caller's remaining stack before they are run.
-set(DMOD_STACK_SIZE 3072)
+set(DMOD_STACK_SIZE 4096)
 
 # Create the module executable
 dmod_add_executable(${MOUNT_MODULE_NAME} ${DMOD_MODULE_VERSION}
