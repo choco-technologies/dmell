@@ -8,11 +8,14 @@ The `mount` command mounts a file system module (e.g. `dmfatfs`, `dmffs`,
 ## Usage
 
 ```
-mount -t <fs> [-o <config>] [<source>] <directory>
+mount [-n] -t <fs> [-o <config>] [<source>] <directory>
 ```
 
 ## Arguments
 
+- `-n` - Do not fail: when the file system cannot be mounted (e.g. a chip
+  that has none yet) `mount` prints nothing of its own and exits with `0`;
+  the file system module has logged the reason (like `nofail` in fstab)
 - `-t <fs>` - Name of the file system module (required)
 - `-o <config>` - Configuration string handed to the file system
 - `<source>` - Handed to the file system as its configuration string when
@@ -31,7 +34,7 @@ documentation. `<source>` and `-o` cannot be used together.
 
 - `0` - Success
 - `-EINVAL` - Invalid arguments
-- `-EIO` - The file system could not be mounted
+- `-EIO` - The file system could not be mounted (not with `-n`)
 
 ## Examples
 
