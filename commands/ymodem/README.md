@@ -34,6 +34,10 @@ ymodem recv [-d DIR]
 - A sender gone without cancelling leaves the receiver waiting: Ctrl-X
   twice stops it.
 - Names with `..` are refused, so nothing is written outside `DIR`.
+- A file that cannot be created is an error. When it is the first one (the directory is not there, nothing is mounted at
+  it - a new chip without a file system -, or it is read-only) the transfer is cancelled at once and the path is named; a
+  later one (e.g. a file another program has open) is received and left out, the batch goes on, and the command ends
+  with `-EIO` naming the files not written.
 - At the end it prints how many files and bytes were received.
 
 ## Senders
@@ -52,5 +56,5 @@ again - slower, still right. 1 KB blocks want a few KB.
 
 - `0` - Every file received
 - `-ECANCELED` - The sender cancelled
-- `-EIO` - Too many errors, or a file could not be written
-- `-EACCES` - A file could not be created
+- `-EIO` - Too many errors, or a file could not be written (also: files left out because they did not open)
+- `-ENOENT` - The first file could not be created: no such directory, no file system there, or read-only

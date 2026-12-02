@@ -344,6 +344,14 @@ static int receive(link_t* link, const char* dir, uint8_t* data, summary_t* sum)
                 file = Dmod_FileOpen(path, "wb");
             }
         }
+        if (file == NULL && sum->files == 0)
+        {
+            /* Nothing written yet: the directory is not there, nothing is mounted at it (a new chip without a file
+             * system) or it is read-only - every file would go the same way. Said at once, not after the batch. */
+            Dmod_SnPrintf(sum->failed, sizeof(sum->failed), "%s", path);
+            cancel();
+            return -ENOENT;
+        }
         if (file == NULL)
             skipped(sum, name);             /* (played, shown: received and left out) */
         put(ACK);
@@ -479,8 +487,14 @@ int main(int argc, char** argv)
     Dmod_Free(data);
 
     if (status == 0 && sum.skipped > 0)
-        Dmod_Printf("\nymodem: %u file(s), %u bytes; %u not written (in use?): %s\n", (unsigned)sum.files,
-                    (unsigned)sum.bytes, (unsigned)sum.skipped, sum.skipped_names);
+    {
+        Dmod_Printf("\nymodem: cannot write %u of %u file(s) (in use?), %u bytes written: %s\n", (unsigned)sum.skipped,
+                    (unsigned)(sum.files + sum.skipped), (unsigned)sum.bytes, sum.skipped_names);
+        status = -EIO;
+    }
+    else if (status == -ENOENT)
+        Dmod_Printf("\nymodem: cannot write '%s' - no such directory, no file system mounted there, or read-only\n",
+                    sum.failed);
     else if (status == 0)
         Dmod_Printf("\nymodem: %u file(s), %u bytes\n", (unsigned)sum.files, (unsigned)sum.bytes);
     else if (status == -ECANCELED)
