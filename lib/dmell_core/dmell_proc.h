@@ -20,9 +20,12 @@
  */
 
 extern dmosi_process_t       dmell_proc_find_by_id( dmosi_process_id_t pid );
+extern dmosi_process_t       dmell_proc_current( void );
 extern dmosi_process_state_t dmell_proc_get_state( dmosi_process_t proc );
 extern void                  dmell_proc_destroy( dmosi_process_t proc );
 extern int                   dmell_proc_wait( dmosi_process_t proc, int32_t timeout_ms );
 extern int                   dmell_proc_get_exit_status( dmosi_process_t proc );
+extern int                   dmell_proc_set_signal_disposition( dmosi_process_t proc, dmosi_signal_t signal, dmosi_signal_disposition_t disposition );
+extern int                   dmell_proc_take_signal( dmosi_process_t proc, dmosi_signal_t* signal );
 
 #endif // DMELL_PROC_H

@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <errno.h>
 #include "dmell_proc.h"
 
 /**
@@ -18,6 +19,11 @@
 dmosi_process_t dmell_proc_find_by_id(dmosi_process_id_t pid)
 {
     (void)pid;
+    return (dmosi_process_t)(intptr_t)1; // arbitrary non-NULL handle
+}
+
+dmosi_process_t dmell_proc_current(void)
+{
     return (dmosi_process_t)(intptr_t)1; // arbitrary non-NULL handle
 }
 
@@ -43,4 +49,21 @@ int dmell_proc_get_exit_status(dmosi_process_t proc)
 {
     (void)proc;
     return 0;
+}
+
+int dmell_proc_set_signal_disposition(dmosi_process_t proc, dmosi_signal_t signal, dmosi_signal_disposition_t disposition)
+{
+    (void)proc;
+    (void)signal;
+    (void)disposition;
+    return 0;
+}
+
+int dmell_proc_take_signal(dmosi_process_t proc, dmosi_signal_t* signal)
+{
+    (void)proc;
+    (void)signal;
+    /* Nothing ever delivers a signal in the fake backend: report "none
+     * pending", exactly like a real backend that has not received any. */
+    return -EAGAIN;
 }

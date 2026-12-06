@@ -4,6 +4,7 @@
 #include "dmod.h"
 #include "dmell_script.h"
 #include "dmell_cmd.h"
+#include "dmell_proc.h"
 
 // Maximum length for word completion buffers
 #define MAX_COMPLETION_WORD_LEN 256
@@ -597,12 +598,25 @@ static size_t handle_tab_completion(char* buffer, size_t position, size_t buffer
  * supports backspace handling (ASCII 127 DEL and 8 BS) using VT100 escape sequences
  * for proper visual feedback. Original echo settings are restored after reading.
  *
+ * Signal mode stays on while reading (only echo/canonical are disabled): when
+ * the user hits Ctrl+C, dmtty's line discipline swallows the interrupt
+ * character and delivers SIGINT to this process instead of a 0x03 byte. The
+ * half-typed line is discarded; the function reports the interruption through
+ * @p interrupted and returns NULL, and the caller decides what to show.
+ *
  * @param state Interactive-mode state (history for arrow-key navigation)
  * @param out_len Output parameter to hold the length of the read line
- * @return char* The read line, or NULL on failure
+ * @param interrupted Output parameter, set to true when SIGINT interrupted the
+ *        line (the returned buffer is then NULL and @p out_len untouched)
+ * @return char* The read line, or NULL on EOF/interruption/failure
  */
-static char* read_line( dmell_ia_state_t* state, size_t* out_len )
+static char* read_line( dmell_ia_state_t* state, size_t* out_len, bool* interrupted )
 {
+    if( interrupted != NULL )
+    {
+        *interrupted = false;
+    }
+
     print_prompt();
 
     size_t buffer_size = 256;
@@ -619,6 +633,12 @@ static char* read_line( dmell_ia_state_t* state, size_t* out_len )
     Dmod_Stdin_SetFlags(new_flags);
     bool should_echo = (original_flags & DMOD_STDIN_FLAG_ECHO) != 0;
 
+    /* This process catches SIGINT (dmell_interactive_mode sets the disposition
+     * once): a Ctrl+C shows up as a pending signal, not as input. Resolved
+     * here because the process never changes for the lifetime of dmell. */
+    dmosi_process_t self = dmell_proc_current();
+    dmosi_signal_t pending_signal;
+
     size_t position = 0;
     // History navigation state
     size_t history_pos = 0;   // 0 = fresh input; 1 = newest history entry; 2 = second newest; …
@@ -633,6 +653,22 @@ static char* read_line( dmell_ia_state_t* state, size_t* out_len )
              * distinct from Enter on an empty line: report EOF to the caller
              * so it stops calling us, instead of spinning forever on an
              * input source that will never produce more data. */
+            Dmod_Free( buffer );
+            buffer = NULL;
+            goto cleanup;
+        }
+        if( self != NULL && dmell_proc_take_signal( self, &pending_signal ) == 0 )
+        {
+            /* Ctrl+C: the line discipline ate the interrupt character (and
+             * whatever was typed with it) and signalled us. Drop the
+             * half-typed line and report the interruption - the caller shows
+             * ^C and prompts again. Checked before c is processed because
+             * the read that woke us up may hand back a 0 from the swallowed
+             * interrupt character rather than real input. */
+            if( interrupted != NULL )
+            {
+                *interrupted = true;
+            }
             Dmod_Free( buffer );
             buffer = NULL;
             goto cleanup;
@@ -813,12 +849,33 @@ int dmell_interactive_mode( dmell_ctx_t* ctx )
         return -ENOMEM;
     }
 
+    /* Catch SIGINT for ourselves: with dmtty's signal mode on, Ctrl+C on the
+     * terminal reaches the shell as a pending signal instead of a 0x03 byte
+     * in the line buffer. Processes dmell spawns in the foreground keep the
+     * default disposition - for them Ctrl+C means death, which is exactly
+     * what it should do to a running command. */
+    dmosi_process_t self = dmell_proc_current();
+    if( self != NULL )
+    {
+        dmell_proc_set_signal_disposition( self, DMOSI_SIGNAL_INT, DMOSI_SIGNAL_DISPOSITION_CATCH );
+    }
+
     while( true )
     {
         size_t line_len = 0;
-        char* line = read_line( state, &line_len );
+        bool interrupted = false;
+        char* line = read_line( state, &line_len, &interrupted );
         if( line == NULL )
         {
+            if( interrupted )
+            {
+                /* Ctrl+C: the half-typed line is gone. dmtty never echoes
+                 * the interrupt character itself (the shell's raw mode owns
+                 * the screen), so the conventional marker is ours to print -
+                 * then prompt again. */
+                Dmod_Printf( "^C\n" );
+                continue;
+            }
             /* EOF (backing device gone) or an allocation failure inside
              * read_line() - either way, nothing more can be read, so stop
              * instead of looping forever on an input source that is done. */
