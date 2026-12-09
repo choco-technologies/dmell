@@ -12,4 +12,4 @@ dmod_add_executable(${YMODEM_MODULE_NAME} ${DMOD_MODULE_VERSION}
 )
 
 # dmosi: the thread sending 'C' until the sender starts
-dmod_link_modules(${YMODEM_MODULE_NAME} dmosi)
+dmod_link_modules(${YMODEM_MODULE_NAME} dmosi dmvfs dmfsi)

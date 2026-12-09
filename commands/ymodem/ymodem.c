@@ -1,5 +1,6 @@
 #include <dmod.h>
 #include <dmosi.h>
+#include <dmvfs.h>
 #include <errno.h>
 #include <string.h>
 
@@ -28,6 +29,18 @@
  *
  * A sender gone without cancelling leaves the receiver waiting: CAN (^X)
  * twice stops it.
+ *
+ * A file is received into DIR/.ymodem.tmp when the volume has room for it
+ * next to the old one (dmvfs_statfs), and only once it is all there the old
+ * one is removed and the new one moved in its place: a transfer that breaks
+ * leaves the old file as it was. When there is no room for both (or the
+ * volume does not tell), the file is written where it belongs at once, over
+ * the old one, as before.
+ *
+ *   ymodem sums [-d DIR]
+ *
+ * Lists the files under DIR (recursively) as "#SUM <crc32 hex> <size> <name>"
+ * lines: a sender that has the same file does not need to send it again.
  */
 
 #define SOH         0x01u
@@ -46,6 +59,8 @@
 #define MAX_PATH    256u
 #define OPEN_MS     2000u           /* A file that does not open is tried again that long (one being read) */
 #define OPEN_TRY_MS 100u
+#define TMP_NAME    ".ymodem.tmp"
+#define TMP_MARGIN  2u              /* Blocks over the file itself: its directory compacting, the rename */
 #define MAX_PACKET  1024u
 #define CHUNK       64u
 
@@ -276,7 +291,42 @@ typedef struct
     char        failed[MAX_PATH];   /* What could not be written, "" */
     uint32_t    skipped;            /* Files received but not written: they did not open (in use) */
     char        skipped_names[MAX_PATH];
+    char        tmp[MAX_PATH];      /* DIR/.ymodem.tmp: where a file is received when there is room */
+    char        path[MAX_PATH];     /* The file being received */
 } summary_t;
+
+/* Is there room on the volume of `dir` for a file of `length` bytes next to the one it replaces? Unknown: no */
+static bool has_room(const char* dir, uint32_t length)
+{
+    dmfsi_statfs_t st;
+    if (length == 0 || dmvfs_statfs((dir[0] != '\0') ? dir : ".", &st) != 0 || st.block_size == 0)
+        return false;
+    uint64_t need = ((uint64_t)length + st.block_size - 1U) / st.block_size + TMP_MARGIN;
+    return st.free_blocks >= need;
+}
+
+/* The received file is all there (in the temporary one): the old one gone, the new one in its place */
+static bool commit(const char* tmp, const char* path)
+{
+    for (uint32_t waited = 0; waited <= OPEN_MS; waited += OPEN_TRY_MS)
+    {
+        (void)Dmod_FileRemove(path);        /* (there may be none) */
+        if (Dmod_Rename(tmp, path) == 0)
+            return true;
+        dmosi_thread_sleep(OPEN_TRY_MS);    /* (one being read: tried again for a while) */
+    }
+    return false;
+}
+
+/* The file is given up: closed, and the temporary one gone (the old one was not touched) */
+static void abandon(void* file, bool via_tmp, const char* tmp)
+{
+    if (file == NULL)
+        return;
+    Dmod_FileClose(file);
+    if (via_tmp)
+        (void)Dmod_FileRemove(tmp);
+}
 
 /* A file that does not open is received all the same - the batch goes on - and named at the end */
 static void skipped(summary_t* sum, const char* name)
@@ -329,22 +379,35 @@ static int receive(link_t* link, const char* dir, uint8_t* data, summary_t* sum)
         for (const char* p = name + strlen(name) + 1; *p >= '0' && *p <= '9'; p++)
             length = length * 10u + (uint32_t)(*p - '0');
 
-        char path[MAX_PATH];
+        char* path = sum->path;
         void* file = NULL;
-        if (target_path(dir, name, path, sizeof(path)))
+        bool via_tmp = false;
+        if (target_path(dir, name, path, MAX_PATH))
         {
             /* A file another program reads just then (a view being shown)
              * does not open for writing until it is closed: tried again for
              * a while - the sender waits for the header's answer longer */
             make_parents(path);
-            file = Dmod_FileOpen(path, "wb");
-            for (uint32_t waited = 0; file == NULL && waited < OPEN_MS; waited += OPEN_TRY_MS)
+            if (has_room(dir, length))
             {
-                dmosi_thread_sleep(OPEN_TRY_MS);
+                file = Dmod_FileOpen(sum->tmp, "wb");
+                via_tmp = (file != NULL);
+            }
+            if (file == NULL)
+            {
+                /* No room next to the old file (or the volume does not tell): written where it belongs. When even that
+                 * does not open - a full volume cannot truncate a file - the old one is removed to make room. */
                 file = Dmod_FileOpen(path, "wb");
+                for (uint32_t waited = 0; file == NULL && waited < OPEN_MS; waited += OPEN_TRY_MS)
+                {
+                    dmosi_thread_sleep(OPEN_TRY_MS);
+                    if (waited == OPEN_TRY_MS)
+                        (void)Dmod_FileRemove(path);
+                    file = Dmod_FileOpen(path, "wb");
+                }
             }
         }
-        if (file == NULL && sum->files == 0)
+        if (file == NULL && sum->files == 0 && sum->skipped == 0)
         {
             /* Nothing written yet: the directory is not there, nothing is mounted at it (a new chip without a file
              * system) or it is read-only - every file would go the same way. Said at once, not after the batch. */
@@ -366,8 +429,7 @@ static int receive(link_t* link, const char* dir, uint8_t* data, summary_t* sum)
             r = receive_packet(link, data, &size, &block);
             if (r == PACKET_CAN)
             {
-                if (file != NULL)
-                    Dmod_FileClose(file);
+                abandon(file, via_tmp, sum->tmp);
                 return -ECANCELED;
             }
             if (r == PACKET_EOT)
@@ -385,8 +447,7 @@ static int receive(link_t* link, const char* dir, uint8_t* data, summary_t* sum)
             {
                 if (++errors > MAX_ERRORS)
                 {
-                    if (file != NULL)
-                        Dmod_FileClose(file);
+                    abandon(file, via_tmp, sum->tmp);
                     cancel();
                     return -EIO;
                 }
@@ -402,7 +463,7 @@ static int receive(link_t* link, const char* dir, uint8_t* data, summary_t* sum)
                     n = length - written;        /* Its padding (0x1A) left out */
                 if (n > 0 && file != NULL && Dmod_FileWrite(data, 1, n, file) != n)
                 {
-                    Dmod_FileClose(file);
+                    abandon(file, via_tmp, sum->tmp);
                     Dmod_SnPrintf(sum->failed, sizeof(sum->failed), "%s", path);
                     cancel();
                     return -EIO;
@@ -415,24 +476,105 @@ static int receive(link_t* link, const char* dir, uint8_t* data, summary_t* sum)
         if (file != NULL)
         {
             Dmod_FileClose(file);
-            sum->files++;
-            sum->bytes += written;
+            if (via_tmp && !commit(sum->tmp, path))
+            {
+                (void)Dmod_FileRemove(sum->tmp);
+                skipped(sum, name);             /* (in use all the time: received and left out) */
+            }
+            else
+            {
+                sum->files++;
+                sum->bytes += written;
+            }
         }
         put(CRC);                           /* The next file's header */
     }
 }
 
+/* CRC-32 (IEEE, as zlib's) */
+static uint32_t crc32_update(uint32_t crc, const uint8_t* data, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+    {
+        crc ^= data[i];
+        for (int k = 0; k < 8; k++)
+            crc = (crc & 1u) ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
+    }
+    return crc;
+}
+
+/* The files under dir/rel, one "#SUM" line each. The buffers are on the heap: the stack is small */
+static void sums_in(const char* dir, const char* rel, uint8_t* buf, uint32_t depth)
+{
+    char* path = Dmod_Malloc(MAX_PATH);
+    char* sub = Dmod_Malloc(MAX_PATH);
+    if (path == NULL || sub == NULL || depth > 8u)
+        goto out;
+    Dmod_SnPrintf(path, MAX_PATH, "%s%s%s", dir, (dir[0] != '\0' && dir[strlen(dir) - 1U] != '/') ? "/" : "", rel);
+    void* dp = Dmod_OpenDir((path[0] != '\0') ? path : ".");
+    if (dp == NULL)
+        goto out;
+    for (const char* entry = Dmod_ReadDir(dp); entry != NULL; entry = Dmod_ReadDir(dp))
+    {
+        if (entry[0] == '.')
+            continue;                           /* (the sender leaves these out too: ., .., .ymodem.tmp) */
+        Dmod_SnPrintf(sub, MAX_PATH, "%s%s%s", rel, (rel[0] != '\0') ? "/" : "", entry);
+        Dmod_SnPrintf(path, MAX_PATH, "%s%s%s", dir, (dir[0] != '\0' && dir[strlen(dir) - 1U] != '/') ? "/" : "", sub);
+        dmfsi_stat_t st;
+        if (dmvfs_stat(path, &st) != 0)
+            continue;
+        if ((st.attr & DMFSI_ATTR_DIRECTORY) != 0u)
+        {
+            sums_in(dir, sub, buf, depth + 1u);     /* (the directory stays open: depth is small) */
+            continue;
+        }
+        void* f = Dmod_FileOpen(path, "rb");
+        if (f == NULL)
+            continue;
+        uint32_t crc = 0xFFFFFFFFu, size = 0;
+        for (size_t n = Dmod_FileRead(buf, 1, 512u, f); n > 0 && n <= 512u; n = Dmod_FileRead(buf, 1, 512u, f))
+        {
+            crc = crc32_update(crc, buf, n);
+            size += (uint32_t)n;
+        }
+        Dmod_FileClose(f);
+        Dmod_Printf("#SUM %x %u %s\n", (unsigned)~crc, (unsigned)size, sub);
+    }
+    Dmod_CloseDir(dp);
+out:
+    if (path != NULL)
+        Dmod_Free(path);
+    if (sub != NULL)
+        Dmod_Free(sub);
+}
+
+static int sums(const char* dir)
+{
+    uint8_t* buf = Dmod_Malloc(512u);
+    if (buf == NULL)
+        return -ENOMEM;
+    sums_in(dir, "", buf, 0);
+    Dmod_Free(buf);
+    dmfsi_statfs_t st;
+    if (dmvfs_statfs((dir[0] != '\0') ? dir : ".", &st) == 0)
+        Dmod_Printf("#SUM-FS %u %u %u\n", (unsigned)st.free_blocks, (unsigned)st.block_count, (unsigned)st.block_size);
+    Dmod_Printf("#SUM-END\n");
+    return 0;
+}
+
 static void usage(void)
 {
     Dmod_Printf("Usage: ymodem recv [-d DIR]\n"
+                "       ymodem sums [-d DIR]\n"
                 "  Receives files (YMODEM batch) over this console: sb of lrzsz, minicom, Tera Term,\n"
-                "  dmod-boot's scripts/ymodem_send.py. Their names (with directories) are under DIR.\n");
+                "  dmod-boot's scripts/ymodem_send.py. Their names (with directories) are under DIR.\n"
+                "  sums lists the files under DIR with their CRC-32 (a sender need not send those it has).\n");
 }
 
 int main(int argc, char** argv)
 {
     const char* dir = "";
-    if (argc < 2 || strcmp(argv[1], "recv") != 0)
+    if (argc < 2 || (strcmp(argv[1], "recv") != 0 && strcmp(argv[1], "sums") != 0))
     {
         usage();
         return -EINVAL;
@@ -447,14 +589,23 @@ int main(int argc, char** argv)
             return -EINVAL;
         }
     }
+    if (strcmp(argv[1], "sums") == 0)
+        return sums(dir);
     if (dir[0] != '\0')
         (void)Dmod_MakeDir(dir, 0755);
 
     uint8_t* data = Dmod_Malloc(1024u + 4u);
     if (data == NULL)
         return -ENOMEM;
-    summary_t sum;
-    memset(&sum, 0, sizeof(sum));
+    summary_t* sum = Dmod_Malloc(sizeof(summary_t));          /* (heap: the stack of a command is 4 KB) */
+    if (sum == NULL)
+    {
+        Dmod_Free(data);
+        return -ENOMEM;
+    }
+    memset(sum, 0, sizeof(*sum));
+    if (target_path(dir, TMP_NAME, sum->tmp, sizeof(sum->tmp)))
+        (void)Dmod_FileRemove(sum->tmp);    /* (what a transfer that broke left) */
 
     /* Raw: no echo, no lines - the bytes as they come */
     uint32_t flags = Dmod_Stdin_GetFlags();
@@ -472,7 +623,7 @@ int main(int argc, char** argv)
                           : NULL;
     if (thread != NULL)
     {
-        status = receive(link, dir, data, &sum);
+        status = receive(link, dir, data, sum);
         link->done = true;
         (void)dmosi_thread_join(thread);
     }
@@ -486,20 +637,21 @@ int main(int argc, char** argv)
     Dmod_Stdin_SetFlags(flags);
     Dmod_Free(data);
 
-    if (status == 0 && sum.skipped > 0)
+    if (status == 0 && sum->skipped > 0)
     {
-        Dmod_Printf("\nymodem: cannot write %u of %u file(s) (in use?), %u bytes written: %s\n", (unsigned)sum.skipped,
-                    (unsigned)(sum.files + sum.skipped), (unsigned)sum.bytes, sum.skipped_names);
+        Dmod_Printf("\nymodem: cannot write %u of %u file(s) (in use?), %u bytes written: %s\n", (unsigned)sum->skipped,
+                    (unsigned)(sum->files + sum->skipped), (unsigned)sum->bytes, sum->skipped_names);
         status = -EIO;
     }
     else if (status == -ENOENT)
         Dmod_Printf("\nymodem: cannot write '%s' - no such directory, no file system mounted there, or read-only\n",
-                    sum.failed);
+                    sum->failed);
     else if (status == 0)
-        Dmod_Printf("\nymodem: %u file(s), %u bytes\n", (unsigned)sum.files, (unsigned)sum.bytes);
+        Dmod_Printf("\nymodem: %u file(s), %u bytes\n", (unsigned)sum->files, (unsigned)sum->bytes);
     else if (status == -ECANCELED)
-        Dmod_Printf("\nymodem: cancelled (%u file(s) received)\n", (unsigned)sum.files);
+        Dmod_Printf("\nymodem: cancelled (%u file(s) received)\n", (unsigned)sum->files);
     else
-        Dmod_Printf("\nymodem: failed (%d)%s%s\n", status, (sum.failed[0] != '\0') ? " at " : "", sum.failed);
+        Dmod_Printf("\nymodem: failed (%d)%s%s\n", status, (sum->failed[0] != '\0') ? " at " : "", sum->failed);
+    Dmod_Free(sum);
     return status;
 }

@@ -12,6 +12,7 @@ the SD card rather than in the firmware.
 
 ```
 ymodem recv [-d DIR]
+ymodem sums [-d DIR]
 ```
 
 ## Options
@@ -20,6 +21,15 @@ ymodem recv [-d DIR]
   Directories in the sent names are created under it as needed.
 
 ## Behavior
+
+- A file is received into `DIR/.ymodem.tmp` when the volume has room for it next to the old one (`dmvfs_statfs`: the
+  file's blocks and 2 more free). Only once it is all there the old file is removed and the new one moved in its place,
+  so a transfer that breaks leaves the old file as it was; what a broken one left behind is removed at the next start.
+  When there is no room for both - or the file system does not tell - the file is written where it belongs at once,
+  over the old one; when even that does not open (a full volume cannot truncate), the old file is removed first.
+- `sums` lists the files under `DIR` (recursively, without names that start with a dot) as `#SUM <crc32 hex> <size>
+  <name>` lines, then `#SUM-FS <free blocks> <blocks> <block size>` (when the file system tells) and `#SUM-END`: a sender
+  that has the same file does not send it again, and knows how much room there is.
 
 - The terminal is in raw mode (no echo, no line editing) while the
   transfer runs, and is restored afterwards.
