@@ -60,7 +60,8 @@
 #define OPEN_MS     2000u           /* A file that does not open is tried again that long (one being read) */
 #define OPEN_TRY_MS 100u
 #define TMP_NAME    ".ymodem.tmp"
-#define TMP_MARGIN  2u              /* Blocks over the file itself: its directory compacting, the rename */
+#define TMP_MARGIN  8u              /* Blocks over the file itself: moving it into a big directory splits and compacts it. A volume
+                                     * that is nearly full gets the file written where it belongs, not a rename that cannot be done */
 #define MAX_PACKET  1024u
 #define CHUNK       64u
 
@@ -308,12 +309,19 @@ static bool has_room(const char* dir, uint32_t length)
 /* The received file is all there (in the temporary one): the old one gone, the new one in its place */
 static bool commit(const char* tmp, const char* path)
 {
-    for (uint32_t waited = 0; waited <= OPEN_MS; waited += OPEN_TRY_MS)
+    dmfsi_stat_t st;
+    /* An old file (it may be one being read: tried again for a while); none - once: a rename that does not work then
+     * is not one that waiting helps. Nothing is removed that is not there: the removal would log an error on the console
+     * the transfer runs on. */
+    bool old = (dmvfs_stat(path, &st) == 0);
+    for (uint32_t waited = 0; waited <= (old ? OPEN_MS : 0u); waited += OPEN_TRY_MS)
     {
-        (void)Dmod_FileRemove(path);        /* (there may be none) */
+        if (old)
+            (void)Dmod_FileRemove(path);
         if (Dmod_Rename(tmp, path) == 0)
             return true;
-        dmosi_thread_sleep(OPEN_TRY_MS);    /* (one being read: tried again for a while) */
+        if (old)
+            dmosi_thread_sleep(OPEN_TRY_MS);
     }
     return false;
 }
@@ -398,10 +406,11 @@ static int receive(link_t* link, const char* dir, uint8_t* data, summary_t* sum)
                 /* No room next to the old file (or the volume does not tell): written where it belongs. When even that
                  * does not open - a full volume cannot truncate a file - the old one is removed to make room. */
                 file = Dmod_FileOpen(path, "wb");
+                dmfsi_stat_t old;
                 for (uint32_t waited = 0; file == NULL && waited < OPEN_MS; waited += OPEN_TRY_MS)
                 {
                     dmosi_thread_sleep(OPEN_TRY_MS);
-                    if (waited == OPEN_TRY_MS)
+                    if (waited == OPEN_TRY_MS && dmvfs_stat(path, &old) == 0)
                         (void)Dmod_FileRemove(path);
                     file = Dmod_FileOpen(path, "wb");
                 }
