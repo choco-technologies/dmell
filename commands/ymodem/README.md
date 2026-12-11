@@ -23,7 +23,7 @@ ymodem sums [-d DIR]
 ## Behavior
 
 - A file is received into `DIR/.ymodem.tmp` when the volume has room for it next to the old one (`dmvfs_statfs`: the
-  file's blocks and 2 more free). Only once it is all there the old file is removed and the new one moved in its place,
+  file's blocks and 8 more free: moving it into a big directory splits and compacts that). Only once it is all there the old file is removed and the new one moved in its place,
   so a transfer that breaks leaves the old file as it was; what a broken one left behind is removed at the next start.
   When there is no room for both - or the file system does not tell - the file is written where it belongs at once,
   over the old one; when even that does not open (a full volume cannot truncate), the old file is removed first.
